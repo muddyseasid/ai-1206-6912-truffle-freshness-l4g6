@@ -179,6 +179,32 @@ class TruffleDispatchLogService:
             for row in rows
         ]
 
+    def latest_release_for_lot(self, lot_id: str) -> DispatchSlip | None:
+        """Return the most recent RELEASE slip for a lot, if any.
+
+        Used by the compliance gate to void a prior release once shelf-life policy
+        marks the batch expired.
+        """
+        release: DispatchSlip | None = None
+        for row in self._ledger.fetch_dispatch_slips(limit=100000):
+            if str(row["lot_id"]) != lot_id or str(row["decision"]) != "RELEASE":
+                continue
+            release = DispatchSlip(
+                slip_id=str(row["slip_id"]),
+                request_id=str(row["request_id"]),
+                lot_id=str(row["lot_id"]),
+                decision=str(row["decision"]),
+                reason_code=str(row["reason_code"]),
+                allocated_grams=int(row["allocated_grams"]),
+                allocated_boxes=int(row["allocated_boxes"]),
+                config_hash=str(row["config_hash"]),
+                prev_digest=str(row["prev_digest"]),
+                entry_digest=str(row["entry_digest"]),
+                recorded_utc=str(row["recorded_utc"]),
+                payload=dict(row["payload"]),
+            )
+        return release
+
     def summarize(self, config_hash: str) -> DispatchSummary:
         """Compute or return cached dispatch summary bound to a policy config_hash."""
         if self._active_config_hash and self._active_config_hash != config_hash:

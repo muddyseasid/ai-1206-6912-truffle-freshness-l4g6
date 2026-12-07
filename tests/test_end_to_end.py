@@ -172,3 +172,145 @@ class TestEndToEndTrufflePipeline(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestShelfLifeAndHarvestCorrectionFlow(unittest.TestCase):
+    """End-to-end: harvest-time bans, shelf-life voids, late corrections, written basis."""
+
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.coord = TruffleRecallCoordinator(
+            db_path=Path(self.tmpdir.name) / "flow.sqlite3",
+            export_dir=Path(self.tmpdir.name) / "exports",
+        )
+
+    def tearDown(self) -> None:
+        self.coord.ledger.close()
+        self.tmpdir.cleanup()
+
+    def _lots(self):
+        return json.loads(
+            (Path(__file__).resolve().parents[1] / "configs" / "truffle_lots.json").read_text(encoding="utf-8")
+        )
+
+    def test_batch_foraged_in_closure_is_blocked_at_open_season_order(self) -> None:
+        lots = self._lots()
+        lots[0]["harvest_utc"] = "2026-05-18T06:00:00Z"  # foraged mid closed season
+        flow = self.coord.run_procurement_flow(
+            {
+                "request_id": "REQ-OPEN-SEASON",
+                "chef_id": "CHEF-MILAN-03",
+                "raw_query": "Alba 白松露 300g",
+                "order_utc": "2026-12-05T10:00:00Z",
+            },
+            lots_override=lots,
+        )
+        blocked = {b["lot_id"]: b for b in flow["blocked_intercepts"]}
+        self.assertIn("LOT-ALBA-2612-01", blocked)
+        self.assertEqual(blocked["LOT-ALBA-2612-01"]["primary_status"], "CLOSED_SEASON_BAN")
+        # The block cites harvest-time evidence, not the (open) order time.
+        evidence = blocked["LOT-ALBA-2612-01"]["matched_rules"][0]["evidence"]
+        self.assertEqual(evidence["triggers"][0]["kind"], "HARVEST_TIME")
+
+    def test_shelf_life_policy_update_voids_prior_release_and_never_redistributes(self) -> None:
+        lots = self._lots()
+        # Lot is compliant and released under the default 72h window.
+        first = self.coord.run_procurement_flow(
+            {
+                "request_id": "REQ-FIRST",
+                "chef_id": "CHEF-PARIS-09",
+                "raw_query": "Alba 白松露 200g <=3.5℃",
+                "order_utc": "2026-12-05T10:30:00Z",
+            },
+            lots_override=lots,
+        )
+        released = [s for s in first["dispatch_slips"] if s["decision"] == "RELEASE"]
+        self.assertTrue(any(s["lot_id"] == "LOT-ALBA-2612-01" for s in released))
+
+        # Publish a shelf-life rule that expires the batch by the time of the retry.
+        payload = dict(self.coord.active_policy().payload)
+        payload["shelf_life_hours"] = {"tuber_magnatum": 48.0}
+        self.coord.publish_policy(expected_version=1, edition_code="2026-TIGHT-SHELF", payload=payload)
+        # Retry two days later: 2026-12-05 05:30 harvest -> ~101h, beyond the new 48h limit.
+        second = self.coord.run_procurement_flow(
+            {
+                "request_id": "REQ-RETRY",
+                "chef_id": "CHEF-PARIS-09",
+                "raw_query": "Alba 白松露 200g <=3.5℃",
+                "order_utc": "2026-12-09T11:00:00Z",
+            },
+            lots_override=lots,
+        )
+        blocked = {b["lot_id"]: b for b in second["blocked_intercepts"]}
+        self.assertIn("LOT-ALBA-2612-01", blocked)
+        self.assertEqual(blocked["LOT-ALBA-2612-01"]["primary_status"], "SHELF_LIFE_EXPIRED")
+        void_slips = [s for s in second["dispatch_slips"] if s["decision"] == "VOID_PRIOR_RELEASE"]
+        self.assertTrue(any(s["lot_id"] == "LOT-ALBA-2612-01" for s in void_slips))
+        # The expired batch never enters the compliant pool nor receives grams again.
+        self.assertNotIn("LOT-ALBA-2612-01", {c["lot_id"] for c in second["compliant_pool"]})
+
+    def test_late_corrected_harvest_time_recomputes_and_is_written_on_slip(self) -> None:
+        lots = self._lots()
+        # First request uses the (wrong) fresh harvest time and releases the lot.
+        self.coord.run_procurement_flow(
+            {
+                "request_id": "REQ-BEFORE-CORRECTION",
+                "chef_id": "CHEF-PARIS-09",
+                "raw_query": "Alba 白松露 200g <=3.5℃",
+                "order_utc": "2026-12-05T10:30:00Z",
+            },
+            lots_override=lots,
+        )
+        # A late record corrects the harvest time a few hours earlier, still inside the 72h window
+        # but after the original run cached a fresher score for the same lot_id.
+        lots[0]["recorded_harvest_utc"] = lots[0]["harvest_utc"]
+        lots[0]["harvest_utc"] = "2026-12-03T02:30:00Z"
+        second = self.coord.run_procurement_flow(
+            {
+                "request_id": "REQ-AFTER-CORRECTION",
+                "chef_id": "CHEF-PARIS-09",
+                "raw_query": "Alba 白松露 200g <=3.5℃",
+                "order_utc": "2026-12-05T10:30:00Z",
+            },
+            lots_override=lots,
+        )
+        self.assertIn("LOT-ALBA-2612-01", second["corrected_harvest_lot_ids"])
+        compliant = {c["lot_id"]: c for c in second["compliant_pool"]}
+        alba = compliant["LOT-ALBA-2612-01"]
+        # 56h at the corrected timestamp (2d8h), not 5h before the correction. Freshness is
+        # capped by the remaining-shelf-life ratio: (72 - 56) / 72 = 0.2222.
+        self.assertAlmostEqual(alba["freshness_score"], 0.2222, places=3)
+        self.assertAlmostEqual(alba["remaining_shelf_life_hours"], 16.0, places=3)
+        basis = next(b for b in second["allocation_basis"] if b["lot_id"] == "LOT-ALBA-2612-01")
+        self.assertTrue(basis["harvest_time_corrected"])
+        self.assertEqual(basis["harvest_utc"], "2026-12-03T02:30:00Z")
+
+    def test_release_slip_states_ordering_and_life_basis(self) -> None:
+        flow = self.coord.run_procurement_flow(
+            {
+                "request_id": "REQ-BASIS",
+                "chef_id": "CHEF-PARIS-09",
+                "raw_query": "Alba 白松露 200g <=3.5℃",
+                "order_utc": "2026-12-05T10:30:00Z",
+            }
+        )
+        self.assertEqual(flow["ordering_policy"], "FRESHNESS_AROMA_JOINT")
+        release = next(s for s in flow["dispatch_slips"] if s["decision"] == "RELEASE")
+        payload = release["payload"]
+        self.assertEqual(payload["basis"], "RANK_ORDERING")
+        for key in (
+            "freshness_score",
+            "aroma_fit",
+            "allocation_score",
+            "harvest_utc",
+            "shelf_life_hours",
+            "remaining_shelf_life_hours",
+            "ordering_policy",
+        ):
+            self.assertIn(key, payload)
+        basis_row = next(b for b in flow["allocation_basis"] if b["lot_id"] == release["lot_id"])
+        self.assertIn("expiry_band", basis_row)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -4,12 +4,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
+from typing import Any
 
 
 class GateDecisionStatus(str, Enum):
     """Priority-ordered compliance arbitration outcomes."""
 
     CLOSED_SEASON_BAN = "CLOSED_SEASON_BAN"
+    SHELF_LIFE_EXPIRED = "SHELF_LIFE_EXPIRED"
     COLD_CHAIN_OVER_TEMP = "COLD_CHAIN_OVER_TEMP"
     SENSOR_TELEMETRY_MISSING = "SENSOR_TELEMETRY_MISSING"
     PASS_DIRECT_FORAGE = "PASS_DIRECT_FORAGE"
@@ -17,10 +19,36 @@ class GateDecisionStatus(str, Enum):
 
 RULE_PRIORITY_MAP: dict[GateDecisionStatus, int] = {
     GateDecisionStatus.CLOSED_SEASON_BAN: 100,
+    GateDecisionStatus.SHELF_LIFE_EXPIRED: 90,
     GateDecisionStatus.COLD_CHAIN_OVER_TEMP: 80,
     GateDecisionStatus.SENSOR_TELEMETRY_MISSING: 60,
     GateDecisionStatus.PASS_DIRECT_FORAGE: 0,
 }
+
+
+@dataclass(frozen=True)
+class ShelfLifeRule:
+    """Per-species fresh-holding limit measured from harvest time.
+
+    ``max_shelf_life_hours`` bounds the compliant hold window for a fresh lot. A
+    stricter rule supersedes any earlier release verdict the ledger still holds
+    for this lot: the expired batch may never be re-divided to a customer.
+    """
+
+    species: str
+    max_shelf_life_hours: float
+    rule_id: str = "SHELF-LIFE-STD"
+    authority: str = ""
+
+
+@dataclass(frozen=True)
+class PriorReleaseRecord:
+    """A previously issued RELEASE decision that shelf-life policy may now void."""
+
+    lot_id: str
+    released_utc: str
+    harvest_utc: str
+    policy_version: int = 0
 
 
 @dataclass(frozen=True)
@@ -44,6 +72,7 @@ class ColdChainPolicy:
     max_cold_temp_c: float = 4.0
     require_telemetry: bool = True
     season_bans: tuple[SeasonBanWindow, ...] = ()
+    shelf_life_rules: tuple[ShelfLifeRule, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -56,6 +85,9 @@ class LotComplianceInput:
     check_utc: str
     transit_temp_c: float | None
     max_allowed_temp_c: float | None = None
+    harvest_utc: str = ""
+    recorded_harvest_utc: str = ""
+    prior_release: PriorReleaseRecord | None = None
 
 
 @dataclass(frozen=True)
@@ -66,6 +98,7 @@ class RuleConflictDetail:
     status: GateDecisionStatus
     priority: int
     detail: str
+    evidence: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -80,3 +113,4 @@ class GateVerdict:
     config_hash: str
     matched_rules: tuple[RuleConflictDetail, ...] = field(default_factory=tuple)
     from_cache: bool = False
+    expired_record_voided: bool = False

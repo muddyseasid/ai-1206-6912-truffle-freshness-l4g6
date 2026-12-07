@@ -169,6 +169,8 @@ class TruffleRequestHandler(BaseHTTPRequestHandler):
                         check_utc=str(row["check_utc"]),
                         transit_temp_c=float(row["transit_temp_c"]) if row.get("transit_temp_c") is not None else None,
                         max_allowed_temp_c=float(row["max_allowed_temp_c"]) if row.get("max_allowed_temp_c") is not None else None,
+                        harvest_utc=str(row.get("harvest_utc", "")),
+                        recorded_harvest_utc=str(row.get("recorded_harvest_utc", "")),
                     )
                     for row in body.get("lots", [])
                 ]
@@ -194,6 +196,9 @@ class TruffleRequestHandler(BaseHTTPRequestHandler):
                         aroma_readings=tuple(float(x) for x in c.get("aroma_readings", ())),
                         reading_mask=tuple(bool(m) for m in c.get("reading_mask", ())),
                         freshness_hours=float(c.get("freshness_hours", 12.0)),
+                        harvest_utc=str(c.get("harvest_utc", "")),
+                        recorded_harvest_utc=str(c.get("recorded_harvest_utc", "")),
+                        shelf_life_hours=float(c["shelf_life_hours"]) if c.get("shelf_life_hours") is not None else None,
                     )
                     for c in body.get("candidates", [])
                 )
@@ -203,6 +208,12 @@ class TruffleRequestHandler(BaseHTTPRequestHandler):
                         config_hash=str(body.get("config_hash", edition.config_hash)),
                         candidates=cands,
                         temperature=float(body.get("temperature", 1.0)),
+                        menu_aroma=tuple(float(v) for v in body.get("menu_aroma", ())),
+                        check_utc=str(body.get("check_utc", "")),
+                        near_expiry_hours=float(body.get("near_expiry_hours", 24.0)),
+                        freshness_weight=float(body.get("freshness_weight", 0.6)),
+                        aroma_weight=float(body.get("aroma_weight", 0.4)),
+                        aroma_tolerance=float(body.get("aroma_tolerance", 0.15)),
                     )
                 )
                 self._send_json(HTTPStatus.OK, asdict(ranked))

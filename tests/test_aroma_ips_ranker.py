@@ -135,3 +135,101 @@ class TestAromaIpsRanker(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestFreshnessAromaOrdering(unittest.TestCase):
+    """Joint freshness/aroma ordering plus near-expiry promotion and correction recompute."""
+
+    def setUp(self) -> None:
+        self.ranker = AromaIpsRankerService()
+
+    @staticmethod
+    def _cand(lot_id, fresh_hours, aroma, shelf, base=3.0, propensity=0.5, harvest="", recorded=""):
+        from truffle_fresh_recall.aroma_ips_ranker import RankCandidate as RC
+
+        return RC(
+            lot_id=lot_id,
+            base_logit=base,
+            rrf_score=0.04,
+            propensity=propensity,
+            aroma_readings=aroma,
+            reading_mask=tuple(True for _ in aroma),
+            freshness_hours=fresh_hours,
+            harvest_utc=harvest,
+            recorded_harvest_utc=recorded,
+            shelf_life_hours=shelf,
+        )
+
+    def _request(self, cands, **kwargs):
+        from truffle_fresh_recall.aroma_ips_ranker import RankingBatchRequest as RBR
+
+        base = dict(
+            request_id="REQ-FA",
+            config_hash="cfg-fa",
+            candidates=tuple(cands),
+            menu_aroma=(0.95, 0.88, 0.75, 0.60, 0.96, 0.85, 0.95, 0.72),
+            check_utc="2026-12-05T10:30:00Z",
+            near_expiry_hours=24.0,
+        )
+        base.update(kwargs)
+        return RBR(**base)
+
+    def test_newest_and_aromatic_wins_jointly_without_expiry_band(self) -> None:
+        old_aromatic = self._cand("LOT-OLD", fresh_hours=60.0, aroma=(0.99, 0.9, 0.8, 0.6, 0.97, 0.9, 0.99, 0.7), shelf=None)
+        fresh_ok = self._cand("LOT-FRESH", fresh_hours=5.0, aroma=(0.9, 0.85, 0.72, 0.58, 0.9, 0.8, 0.91, 0.69), shelf=None)
+        res = self.ranker.rank_batch(self._request([old_aromatic, fresh_ok], near_expiry_hours=0.0))
+        # With no shelf-life and no near-expiry promotion, fresher batch wins on joint score.
+        self.assertEqual(res.ranked_lots[0].lot_id, "LOT-FRESH")
+        self.assertEqual(res.ordering_policy, "FRESHNESS_AROMA_JOINT")
+
+    def test_near_expiry_lot_promoted_only_when_aroma_fits_menu(self) -> None:
+        # Near-expiry but aromatic: promoted (usable time first).
+        near_aromatic = self._cand(
+            "LOT-NEAR", fresh_hours=100.0, aroma=(0.94, 0.87, 0.74, 0.6, 0.95, 0.84, 0.94, 0.71), shelf=110.0
+        )
+        fresh_mid = self._cand(
+            "LOT-MID", fresh_hours=6.0, aroma=(0.9, 0.85, 0.72, 0.58, 0.9, 0.8, 0.91, 0.69), shelf=72.0
+        )
+        res = self.ranker.rank_batch(self._request([near_aromatic, fresh_mid]))
+        self.assertEqual(res.ranked_lots[0].lot_id, "LOT-NEAR")
+        self.assertEqual(res.ranked_lots[0].expiry_band, "NEAR_EXPIRY")
+        self.assertTrue(res.ranked_lots[0].promoted_for_expiry)
+
+    def test_near_expiry_off_menu_not_promoted(self) -> None:
+        # Near-expiry with a badly mismatched aroma: not promoted.
+        near_offmenu = self._cand(
+            "LOT-OFF", fresh_hours=100.0, aroma=(0.01, 0.01, 0.01, 1.0, 0.01, 0.01, 0.01, 1.0), shelf=110.0
+        )
+        fresh_onmenu = self._cand(
+            "LOT-ON", fresh_hours=8.0, aroma=(0.95, 0.88, 0.77, 0.61, 0.96, 0.86, 0.95, 0.72), shelf=72.0
+        )
+        res = self.ranker.rank_batch(self._request([near_offmenu, fresh_onmenu], aroma_tolerance=0.1))
+        self.assertEqual(res.ranked_lots[0].lot_id, "LOT-ON")
+        self.assertFalse(res.ranked_lots[0].promoted_for_expiry)
+
+    def test_corrected_harvest_time_recomputes_freshness_and_bypasses_cache(self) -> None:
+        # First pass scores with the old (fresh) timestamp and caches it.
+        original = self._cand(
+            "LOT-LATE", fresh_hours=0.0, aroma=(0.9, 0.85, 0.72, 0.58, 0.9, 0.8, 0.91, 0.69),
+            shelf=72.0, harvest="2026-12-05T05:30:00Z",
+        )
+        first = self.ranker.rank_batch(self._request([original]))
+        old_freshness = first.ranked_lots[0].freshness_score
+        self.assertGreater(old_freshness, 0.7)
+
+        # Late correction moves the harvest time back four days for the same lot id.
+        corrected = self._cand(
+            "LOT-LATE", fresh_hours=0.0, aroma=(0.9, 0.85, 0.72, 0.58, 0.9, 0.8, 0.91, 0.69),
+            shelf=72.0, harvest="2026-12-01T08:00:00Z",
+            recorded="2026-12-05T05:30:00Z",
+        )
+        res = self.ranker.rank_batch(self._request([corrected]))
+        item = res.ranked_lots[0]
+        self.assertFalse(item.from_cache)
+        self.assertLess(item.freshness_score, old_freshness)
+        self.assertLess(item.remaining_shelf_life_hours, 0.0)
+        self.assertEqual(res.corrected_harvest_lot_ids, ("LOT-LATE",))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -13,14 +13,15 @@ from .contracts import (
     LotComplianceInput,
     RuleConflictDetail,
     SeasonBanWindow,
+    ShelfLifeRule,
 )
 
 
 class ClosedSeasonGateService:
-    """Evaluates truffle lots under fixed priority: CLOSED_SEASON_BAN > COLD_CHAIN_OVER_TEMP > PASS."""
+    """Evaluates truffle lots under fixed priority: SEASON BAN > SHELF-LIFE EXPIRED > OVER-TEMP > PASS."""
 
     def __init__(self) -> None:
-        self._decision_cache: dict[tuple[str, str, str, str, str, float | None, float], GateVerdict] = {}
+        self._decision_cache: dict[tuple[str, str, str, str, str, float | None, float, str, str, tuple], GateVerdict] = {}
         self._active_config_hash: str = ""
         self._invalidation_count: int = 0
         self._cache_hits: int = 0
@@ -33,6 +34,15 @@ class ClosedSeasonGateService:
         if parsed.tzinfo is None:
             parsed = parsed.replace(tzinfo=timezone.utc)
         return parsed.astimezone(timezone.utc)
+
+    @classmethod
+    def _safe_parse_utc(cls, ts_text: str) -> datetime | None:
+        if not ts_text:
+            return None
+        try:
+            return cls._parse_utc(ts_text)
+        except ValueError:
+            return None
 
     @classmethod
     def in_half_open_window(cls, check_utc: str, window: SeasonBanWindow) -> bool:
@@ -60,6 +70,125 @@ class ClosedSeasonGateService:
             "cache_misses": self._cache_misses,
         }
 
+    @staticmethod
+    def shelf_life_rule_for(species: str, policy: ColdChainPolicy) -> ShelfLifeRule | None:
+        """Pick the strictest shelf-life rule whose species matches (``*`` is a wildcard)."""
+        matches = [
+            rule
+            for rule in policy.shelf_life_rules
+            if rule.species == "*" or rule.species == species
+        ]
+        if not matches:
+            return None
+        return min(matches, key=lambda r: (float(r.max_shelf_life_hours), r.rule_id))
+
+    @classmethod
+    def elapsed_hours(cls, from_utc: str, to_utc: str) -> float | None:
+        """Hours elapsed between two timestamps, or None when either cannot be parsed."""
+        start = cls._safe_parse_utc(from_utc)
+        end = cls._safe_parse_utc(to_utc)
+        if start is None or end is None:
+            return None
+        return (end - start).total_seconds() / 3600.0
+
+    @classmethod
+    def remaining_shelf_life_hours(cls, item: LotComplianceInput, policy: ColdChainPolicy) -> float | None:
+        """Hours left before the lot's shelf-life rule expires at check time; None if unknown."""
+        rule = cls.shelf_life_rule_for(item.species, policy)
+        if rule is None or not item.harvest_utc:
+            return None
+        elapsed = cls.elapsed_hours(item.harvest_utc, item.check_utc)
+        if elapsed is None:
+            return None
+        return float(rule.max_shelf_life_hours) - elapsed
+
+    def _collect_season_matches(
+        self,
+        item: LotComplianceInput,
+        policy: ColdChainPolicy,
+    ) -> list[RuleConflictDetail]:
+        """Match season bans against BOTH order time and harvest time (half-open windows)."""
+        matches: list[RuleConflictDetail] = []
+        for window in policy.season_bans:
+            region_match = window.region == "*" or window.region == item.origin_region
+            species_match = window.species == "*" or window.species == item.species
+            if not (region_match and species_match):
+                continue
+            triggers: list[dict[str, str]] = []
+            if self.in_half_open_window(item.check_utc, window):
+                triggers.append({"timestamp": item.check_utc, "kind": "ORDER_TIME"})
+            # A batch foraged while closed stays banned even if the order is placed after opening.
+            if item.harvest_utc and self.in_half_open_window(item.harvest_utc, window):
+                triggers.append({"timestamp": item.harvest_utc, "kind": "HARVEST_TIME"})
+            if not triggers:
+                continue
+            matches.append(
+                RuleConflictDetail(
+                    rule_id=window.rule_id,
+                    status=GateDecisionStatus.CLOSED_SEASON_BAN,
+                    priority=RULE_PRIORITY_MAP[GateDecisionStatus.CLOSED_SEASON_BAN],
+                    detail=(
+                        f"Closed season [{window.ban_start_utc}, {window.ban_end_utc}) matched "
+                        f"{'/'.join(t['kind'] for t in triggers)} for {item.origin_region}/{item.species}"
+                    ),
+                    evidence={
+                        "window": {
+                            "ban_start_utc": window.ban_start_utc,
+                            "ban_end_utc": window.ban_end_utc,
+                            "region": window.region,
+                            "species": window.species,
+                            "authority": window.authority,
+                        },
+                        "triggers": triggers,
+                    },
+                )
+            )
+        return matches
+
+    def _collect_shelf_life_matches(
+        self,
+        item: LotComplianceInput,
+        policy: ColdChainPolicy,
+    ) -> list[RuleConflictDetail]:
+        """Flag lots that exceed the active per-species fresh-holding limit."""
+        rule = self.shelf_life_rule_for(item.species, policy)
+        if rule is None or not item.harvest_utc:
+            return []
+        elapsed = self.elapsed_hours(item.harvest_utc, item.check_utc)
+        if elapsed is None:
+            return []
+        evidence: dict[str, object] = {
+            "rule_id": rule.rule_id,
+            "species": item.species,
+            "max_shelf_life_hours": float(rule.max_shelf_life_hours),
+            "harvest_utc": item.harvest_utc,
+            "recorded_harvest_utc": item.recorded_harvest_utc,
+            "harvest_time_corrected": bool(item.recorded_harvest_utc and item.recorded_harvest_utc != item.harvest_utc),
+            "check_utc": item.check_utc,
+            "elapsed_hours": round(elapsed, 4),
+        }
+        if item.prior_release is not None:
+            evidence["prior_release"] = {
+                "lot_id": item.prior_release.lot_id,
+                "released_utc": item.prior_release.released_utc,
+                "policy_version": item.prior_release.policy_version,
+            }
+            evidence["rule_changed_since_release"] = item.prior_release.policy_version != policy.version
+        if elapsed <= float(rule.max_shelf_life_hours):
+            return []
+        return [
+            RuleConflictDetail(
+                rule_id=rule.rule_id,
+                status=GateDecisionStatus.SHELF_LIFE_EXPIRED,
+                priority=RULE_PRIORITY_MAP[GateDecisionStatus.SHELF_LIFE_EXPIRED],
+                detail=(
+                    f"Batch held {elapsed:.2f}h since harvest {item.harvest_utc}, exceeding "
+                    f"shelf-life limit {float(rule.max_shelf_life_hours):.2f}h; prior release is void."
+                ),
+                evidence=evidence,
+            )
+        ]
+
     def _collect_matches(
         self,
         item: LotComplianceInput,
@@ -72,22 +201,9 @@ class ClosedSeasonGateService:
             else policy.max_cold_temp_c
         )
 
-        # Evaluate all seasonal bans independently of list order.
-        for window in policy.season_bans:
-            region_match = window.region == "*" or window.region == item.origin_region
-            species_match = window.species == "*" or window.species == item.species
-            if region_match and species_match and self.in_half_open_window(item.check_utc, window):
-                matches.append(
-                    RuleConflictDetail(
-                        rule_id=window.rule_id,
-                        status=GateDecisionStatus.CLOSED_SEASON_BAN,
-                        priority=RULE_PRIORITY_MAP[GateDecisionStatus.CLOSED_SEASON_BAN],
-                        detail=(
-                            f"Harvest/order UTC {item.check_utc} falls inside closed season "
-                            f"[{window.ban_start_utc}, {window.ban_end_utc}) for {item.origin_region}/{item.species}"
-                        ),
-                    )
-                )
+        # Evaluate all seasonal bans independently of list order, at order AND harvest time.
+        matches.extend(self._collect_season_matches(item, policy))
+        matches.extend(self._collect_shelf_life_matches(item, policy))
 
         if item.transit_temp_c is None or not math.isfinite(item.transit_temp_c):
             if policy.require_telemetry:
@@ -97,6 +213,7 @@ class ClosedSeasonGateService:
                         status=GateDecisionStatus.SENSOR_TELEMETRY_MISSING,
                         priority=RULE_PRIORITY_MAP[GateDecisionStatus.SENSOR_TELEMETRY_MISSING],
                         detail="Cold-chain temperature probe telemetry is missing or non-finite.",
+                        evidence={"transit_temp_c": None},
                     )
                 )
         elif item.transit_temp_c > effective_temp_limit:
@@ -109,6 +226,10 @@ class ClosedSeasonGateService:
                         f"Transit temperature {item.transit_temp_c:.2f}C exceeds cold-chain threshold "
                         f"{effective_temp_limit:.2f}C"
                     ),
+                    evidence={
+                        "transit_temp_c": float(item.transit_temp_c),
+                        "effective_temp_limit_c": float(effective_temp_limit),
+                    },
                 )
             )
 
@@ -119,6 +240,7 @@ class ClosedSeasonGateService:
                     status=GateDecisionStatus.PASS_DIRECT_FORAGE,
                     priority=RULE_PRIORITY_MAP[GateDecisionStatus.PASS_DIRECT_FORAGE],
                     detail=f"In-season and cold-chain compliant (<= {effective_temp_limit:.2f}C).",
+                    evidence={"effective_temp_limit_c": float(effective_temp_limit)},
                 )
             )
 
@@ -139,6 +261,7 @@ class ClosedSeasonGateService:
             else policy.max_cold_temp_c
         )
         temp_key = None if item.transit_temp_c is None or not math.isfinite(item.transit_temp_c) else round(item.transit_temp_c, 4)
+        prior = item.prior_release
         cache_key = (
             policy.config_hash,
             item.lot_id,
@@ -147,6 +270,9 @@ class ClosedSeasonGateService:
             item.check_utc,
             temp_key,
             round(effective_limit, 4),
+            item.harvest_utc,
+            item.recorded_harvest_utc,
+            (prior.lot_id, prior.released_utc, prior.harvest_utc, prior.policy_version) if prior is not None else None,
         )
         cached = self._decision_cache.get(cache_key)
         if cached is not None:
@@ -160,12 +286,15 @@ class ClosedSeasonGateService:
                 config_hash=cached.config_hash,
                 matched_rules=cached.matched_rules,
                 from_cache=True,
+                expired_record_voided=cached.expired_record_voided,
             )
 
         self._cache_misses += 1
         matches = self._collect_matches(item, policy)
         primary = matches[0]
         allowed = primary.status == GateDecisionStatus.PASS_DIRECT_FORAGE
+        # An expired stash voids any prior release; that release record must not be re-issued.
+        voided = item.prior_release is not None and primary.status == GateDecisionStatus.SHELF_LIFE_EXPIRED
         verdict = GateVerdict(
             lot_id=item.lot_id,
             allowed=allowed,
@@ -175,6 +304,7 @@ class ClosedSeasonGateService:
             config_hash=policy.config_hash,
             matched_rules=tuple(matches),
             from_cache=False,
+            expired_record_voided=voided,
         )
         self._decision_cache[cache_key] = verdict
         return verdict

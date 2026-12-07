@@ -163,3 +163,131 @@ class TestClosedSeasonGate(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestHarvestTimeAndShelfLifeGate(unittest.TestCase):
+    """Gate must judge harvest time, not just order time, and void expired releases."""
+
+    def setUp(self) -> None:
+        from truffle_fresh_recall.closed_season_gate import PriorReleaseRecord, ShelfLifeRule
+
+        self.PriorReleaseRecord = PriorReleaseRecord
+        self.gate = ClosedSeasonGateService()
+        self.bans = (
+            SeasonBanWindow(
+                rule_id="BAN-ALBA-SPRING",
+                region="piedmont_alba",
+                species="tuber_magnatum",
+                ban_start_utc="2026-02-01T00:00:00Z",
+                ban_end_utc="2026-09-20T00:00:00Z",
+            ),
+        )
+        self.rules = (ShelfLifeRule(species="tuber_magnatum", max_shelf_life_hours=72.0, rule_id="SHELF-ALBA-72H"),)
+
+    def test_order_after_opening_cannot_release_batch_foraged_in_closed_season(self) -> None:
+        policy = ColdChainPolicy(
+            version=1,
+            config_hash="cfg-harvest-ban",
+            season_bans=self.bans,
+            shelf_life_rules=self.rules,
+        )
+        # Foraged 2026-05-18 (closed), ordered 2026-12-05 (open), fresh cold chain.
+        lot = LotComplianceInput(
+            lot_id="LOT-FORAGED-IN-CLOSURE",
+            species="tuber_magnatum",
+            origin_region="piedmont_alba",
+            check_utc="2026-12-05T10:30:00Z",
+            transit_temp_c=2.4,
+            harvest_utc="2026-05-18T06:00:00Z",
+        )
+        verdict = self.gate.evaluate_lot(lot, policy)
+        self.assertFalse(verdict.allowed)
+        self.assertEqual(verdict.primary_status, GateDecisionStatus.CLOSED_SEASON_BAN)
+        harvest_trigger = verdict.matched_rules[0].evidence["triggers"]
+        self.assertEqual([t["kind"] for t in harvest_trigger], ["HARVEST_TIME"])
+
+    def test_order_inside_closure_still_blocks_on_order_time(self) -> None:
+        policy = ColdChainPolicy(version=1, config_hash="cfg-order-ban", season_bans=self.bans, shelf_life_rules=self.rules)
+        lot = LotComplianceInput(
+            lot_id="LOT-ORDERED-IN-CLOSURE",
+            species="tuber_magnatum",
+            origin_region="piedmont_alba",
+            check_utc="2026-05-18T08:00:00Z",
+            transit_temp_c=2.4,
+            harvest_utc="2026-12-05T06:00:00Z",
+        )
+        verdict = self.gate.evaluate_lot(lot, policy)
+        self.assertFalse(verdict.allowed)
+        self.assertEqual(verdict.primary_status, GateDecisionStatus.CLOSED_SEASON_BAN)
+
+    def test_shelf_life_policy_update_expires_batch_and_voids_prior_release(self) -> None:
+        policy = ColdChainPolicy(version=2, config_hash="cfg-shelf", shelf_life_rules=self.rules)
+        prior = self.PriorReleaseRecord(
+            lot_id="LOT-AGED",
+            released_utc="2026-12-01T09:00:00Z",
+            harvest_utc="2026-12-01T08:00:00Z",
+            policy_version=1,
+        )
+        # Harvested 2026-12-01, checked 2026-12-05 -> 97h > 72h.
+        lot = LotComplianceInput(
+            lot_id="LOT-AGED",
+            species="tuber_magnatum",
+            origin_region="piedmont_alba",
+            check_utc="2026-12-05T10:30:00Z",
+            transit_temp_c=2.4,
+            harvest_utc="2026-12-01T08:00:00Z",
+            prior_release=prior,
+        )
+        verdict = self.gate.evaluate_lot(lot, policy)
+        self.assertFalse(verdict.allowed)
+        self.assertEqual(verdict.primary_status, GateDecisionStatus.SHELF_LIFE_EXPIRED)
+        self.assertTrue(verdict.expired_record_voided)
+        expired_detail = verdict.matched_rules[0]
+        self.assertEqual(expired_detail.evidence["prior_release"]["policy_version"], 1)
+        self.assertTrue(expired_detail.evidence["rule_changed_since_release"])
+
+    def test_shelf_life_beats_cold_chain_priority(self) -> None:
+        policy = ColdChainPolicy(version=2, config_hash="cfg-shelf-hot", shelf_life_rules=self.rules)
+        lot = LotComplianceInput(
+            lot_id="LOT-EXPIRED-HOT",
+            species="tuber_magnatum",
+            origin_region="piedmont_alba",
+            check_utc="2026-12-06T10:30:00Z",
+            transit_temp_c=6.0,
+            harvest_utc="2026-12-01T08:00:00Z",
+        )
+        verdict = self.gate.evaluate_lot(lot, policy)
+        self.assertEqual(verdict.primary_status, GateDecisionStatus.SHELF_LIFE_EXPIRED)
+        self.assertEqual(verdict.primary_priority, 90)
+        # Both expired and over-temp are recorded, but the expiry reason dominates.
+        statuses = {m.status for m in verdict.matched_rules}
+        self.assertIn(GateDecisionStatus.COLD_CHAIN_OVER_TEMP, statuses)
+
+    def test_harvest_time_correction_changes_cache_key(self) -> None:
+        policy = ColdChainPolicy(version=1, config_hash="cfg-corrected", shelf_life_rules=self.rules)
+        corrected_lot = LotComplianceInput(
+            lot_id="LOT-CORRECTED",
+            species="tuber_magnatum",
+            origin_region="piedmont_alba",
+            check_utc="2026-12-05T10:30:00Z",
+            transit_temp_c=2.4,
+            harvest_utc="2026-12-05T05:30:00Z",
+            recorded_harvest_utc="2026-12-01T08:00:00Z",
+        )
+        stale_lot = LotComplianceInput(
+            lot_id="LOT-CORRECTED",
+            species="tuber_magnatum",
+            origin_region="piedmont_alba",
+            check_utc="2026-12-05T10:30:00Z",
+            transit_temp_c=2.4,
+            harvest_utc="2026-12-01T08:00:00Z",
+        )
+        stale_first = self.gate.evaluate_lot(stale_lot, policy)
+        self.assertFalse(stale_first.allowed)
+        corrected = self.gate.evaluate_lot(corrected_lot, policy)
+        self.assertTrue(corrected.allowed)
+        self.assertFalse(corrected.from_cache)
+
+
+if __name__ == "__main__":
+    unittest.main()

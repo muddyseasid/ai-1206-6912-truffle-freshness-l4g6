@@ -5,8 +5,10 @@ from .contracts import (
     GateDecisionStatus,
     GateVerdict,
     LotComplianceInput,
+    PriorReleaseRecord,
     RuleConflictDetail,
     SeasonBanWindow,
+    ShelfLifeRule,
 )
 from .service import ClosedSeasonGateService
 
@@ -16,6 +18,8 @@ __all__ = [
     "GateDecisionStatus",
     "GateVerdict",
     "LotComplianceInput",
+    "PriorReleaseRecord",
     "RuleConflictDetail",
     "SeasonBanWindow",
+    "ShelfLifeRule",
 ]

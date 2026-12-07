@@ -6,6 +6,17 @@
   "rrf_k": 60,
   "ips_min_propensity": 0.05,
   "ips_cap_weight": 10.0,
+  "freshness_weight": 0.6,
+  "aroma_weight": 0.4,
+  "aroma_tolerance": 0.15,
+  "near_expiry_hours": 24.0,
+  "shelf_life_hours": {
+    "tuber_magnatum": 72.0,
+    "tuber_melanosporum": 120.0,
+    "tuber_uncinatum": 96.0,
+    "tuber_aestivum": 96.0,
+    "tuber_indicum": 120.0
+  },
   "season_bans": [
     {
       "rule_id": "BAN-PIEDMONT-MAGNATUM-SPRING",

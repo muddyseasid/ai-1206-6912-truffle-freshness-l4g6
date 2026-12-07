@@ -22,6 +22,7 @@ class TruffleLotFeature:
     base_logit: float
     aroma_vector: tuple[float, ...]
     chef_affinity: float = 0.5
+    recorded_harvest_utc: str = ""
 
 
 @dataclass(frozen=True)

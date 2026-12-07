@@ -13,7 +13,9 @@ from .closed_season_gate import (
     ClosedSeasonGateService,
     ColdChainPolicy,
     LotComplianceInput,
+    PriorReleaseRecord,
     SeasonBanWindow,
+    ShelfLifeRule,
 )
 from .forage_multi_hit import ForageMultiHitService, MultiHitRecallRequest, TruffleLotFeature
 from .lot_quota_divider import LotQuotaDividerService, LotSupplyBucket, QuotaAllocationRequest
@@ -28,6 +30,19 @@ from .sqlite_ledger import SqliteWalLedger
 from .truffle_dispatch_log import TruffleDispatchLogService
 from .truffle_eval_probe import EvalQueryCase, TruffleEvalProbeService
 from .truffle_intent_lexer import ChefQueryRequest, TruffleIntentLexerService
+
+# Species-specific fresh-holding windows enforced by the compliance gate. These
+# are also broadcast through the policy payload so a policy update can tighten
+# them; ``_shelf_life_rules`` reads the merged result.
+DEFAULT_SHELF_LIFE_HOURS: dict[str, float] = {
+    "tuber_magnatum": 72.0,
+    "tuber_melanosporum": 120.0,
+    "tuber_uncinatum": 96.0,
+    "tuber_aestivum": 96.0,
+    "tuber_indicum": 120.0,
+}
+
+NEAR_EXPIRY_HOURS = 24.0
 
 
 def _default_repo_root() -> Path:
@@ -110,6 +125,7 @@ class TruffleRecallCoordinator:
                     base_logit=float(item.get("base_logit", 1.0)),
                     aroma_vector=tuple(float(v) for v in item.get("aroma_vector", ())),
                     chef_affinity=float(item.get("chef_affinity", 0.5)),
+                    recorded_harvest_utc=str(item.get("recorded_harvest_utc", "")),
                 )
             )
         return lots
@@ -118,6 +134,49 @@ class TruffleRecallCoordinator:
         if not path.is_file():
             return []
         return self.load_lots_payload(json.loads(path.read_text(encoding="utf-8")))
+
+    @staticmethod
+    def build_shelf_life_rules(edition: PolicyEdition) -> tuple[ShelfLifeRule, ...]:
+        """Resolve shelf-life rules from defaults overlaid by the active policy payload.
+
+        The payload may carry ``shelf_life_hours`` as a ``{species, max_shelf_life_hours}``
+        mapping or ``shelf_life_rules`` as explicit rule rows. Policy layering keeps a
+        tightened limit authoritative without silently dropping the species defaults.
+        """
+        merged: dict[str, float] = dict(DEFAULT_SHELF_LIFE_HOURS)
+        payload = edition.payload
+
+        raw_map = payload.get("shelf_life_hours")
+        if isinstance(raw_map, dict):
+            for species, hours in raw_map.items():
+                try:
+                    merged[str(species)] = float(hours)
+                except (TypeError, ValueError):
+                    continue
+
+        explicit = payload.get("shelf_life_rules")
+        if isinstance(explicit, list) and explicit:
+            rules: list[ShelfLifeRule] = []
+            for row in explicit:
+                rules.append(
+                    ShelfLifeRule(
+                        species=str(row.get("species", "*")),
+                        max_shelf_life_hours=float(row["max_shelf_life_hours"]),
+                        rule_id=str(row.get("rule_id", f"SHELF-LIFE-{row.get('species', 'ALL')}")),
+                        authority=str(row.get("authority", "")),
+                    )
+                )
+            return tuple(rules)
+
+        return tuple(
+            ShelfLifeRule(
+                species=species,
+                max_shelf_life_hours=hours,
+                rule_id=f"SHELF-LIFE-{species.upper()}",
+                authority="coordinator_default",
+            )
+            for species, hours in sorted(merged.items())
+        )
 
     @staticmethod
     def build_gate_policy(edition: PolicyEdition) -> ColdChainPolicy:
@@ -140,6 +199,7 @@ class TruffleRecallCoordinator:
             max_cold_temp_c=float(payload.get("max_cold_temp_c", 4.0)),
             require_telemetry=bool(payload.get("require_telemetry", True)),
             season_bans=bans,
+            shelf_life_rules=TruffleRecallCoordinator.build_shelf_life_rules(edition),
         )
 
     def active_policy(self) -> PolicyEdition:
@@ -148,6 +208,26 @@ class TruffleRecallCoordinator:
         if edition is None:
             raise RuntimeError("No active policy edition found in registry.")
         return edition
+
+    @staticmethod
+    def _near_expiry_hours(payload: dict[str, Any]) -> float:
+        try:
+            value = float(payload.get("near_expiry_hours", NEAR_EXPIRY_HOURS))
+        except (TypeError, ValueError):
+            return NEAR_EXPIRY_HOURS
+        return max(0.0, value)
+
+    @staticmethod
+    def _shelf_life_hours_for(species: str, policy: ColdChainPolicy) -> float | None:
+        rule = ClosedSeasonGateService.shelf_life_rule_for(species, policy)
+        return None if rule is None else float(rule.max_shelf_life_hours)
+
+    def _policy_version_for_hash(self, config_hash: str) -> int:
+        """Resolve the policy version a prior slip was recorded under (0 when unknown)."""
+        for row in self.ledger.list_policy_editions():
+            if str(row["config_hash"]) == config_hash:
+                return int(row["version"])
+        return 0
 
     def run_procurement_flow(
         self,
@@ -186,17 +266,32 @@ class TruffleRecallCoordinator:
         recall_result = self.recall.search(lots, recall_req)
         hit_by_lot = {hit.lot_id: hit for hit in recall_result.hits}
 
-        gate_inputs = [
-            LotComplianceInput(
-                lot_id=hit.lot_id,
-                species=lot_map[hit.lot_id].species,
-                origin_region=lot_map[hit.lot_id].origin_region,
-                check_utc=intent.order_utc,
-                transit_temp_c=lot_map[hit.lot_id].transit_temp_c,
-                max_allowed_temp_c=intent.max_temp_c,
+        gate_inputs = []
+        for hit in recall_result.hits:
+            lot = lot_map[hit.lot_id]
+            prior = self.dispatch_log.latest_release_for_lot(lot.lot_id)
+            gate_inputs.append(
+                LotComplianceInput(
+                    lot_id=hit.lot_id,
+                    species=lot.species,
+                    origin_region=lot.origin_region,
+                    check_utc=intent.order_utc,
+                    transit_temp_c=lot.transit_temp_c,
+                    max_allowed_temp_c=intent.max_temp_c,
+                    harvest_utc=lot.harvest_utc,
+                    recorded_harvest_utc=lot.recorded_harvest_utc,
+                    prior_release=(
+                        PriorReleaseRecord(
+                            lot_id=prior.lot_id,
+                            released_utc=prior.recorded_utc,
+                            harvest_utc=lot.harvest_utc,
+                            policy_version=self._policy_version_for_hash(prior.config_hash),
+                        )
+                        if prior is not None
+                        else None
+                    ),
+                )
             )
-            for hit in recall_result.hits
-        ]
         compliant_verdicts, blocked_verdicts = self.gate.evaluate_batch(gate_inputs, gate_policy)
 
         rank_candidates = tuple(
@@ -207,6 +302,9 @@ class TruffleRecallCoordinator:
                 propensity=lot_map[v.lot_id].propensity,
                 aroma_readings=lot_map[v.lot_id].aroma_vector,
                 reading_mask=tuple(True for _ in lot_map[v.lot_id].aroma_vector),
+                harvest_utc=lot_map[v.lot_id].harvest_utc,
+                recorded_harvest_utc=lot_map[v.lot_id].recorded_harvest_utc,
+                shelf_life_hours=self._shelf_life_hours_for(lot_map[v.lot_id].species, gate_policy),
             )
             for v in compliant_verdicts
         )
@@ -217,6 +315,12 @@ class TruffleRecallCoordinator:
                 candidates=rank_candidates,
                 min_propensity=float(edition.payload.get("ips_min_propensity", 0.05)),
                 cap_weight=float(edition.payload.get("ips_cap_weight", 10.0)),
+                menu_aroma=intent.desired_aroma,
+                check_utc=intent.order_utc,
+                near_expiry_hours=self._near_expiry_hours(edition.payload),
+                freshness_weight=float(edition.payload.get("freshness_weight", 0.6)),
+                aroma_weight=float(edition.payload.get("aroma_weight", 0.4)),
+                aroma_tolerance=float(edition.payload.get("aroma_tolerance", 0.15)),
             )
         )
 
@@ -244,25 +348,46 @@ class TruffleRecallCoordinator:
             )
         )
         alloc_by_lot = {a.lot_id: a for a in quota_receipt.allocations}
+        allocation_basis: list[dict[str, Any]] = []
 
         slips: list[dict[str, Any]] = []
         if record_slips:
             for verdict in blocked_verdicts:
+                span = self._lot_life_span(verdict.lot_id, lot_map, gate_policy, intent.order_utc)
+                if verdict.expired_record_voided:
+                    decision = "VOID_PRIOR_RELEASE"
+                else:
+                    decision = "INTERCEPT"
                 slip = self.dispatch_log.record_slip(
                     request_id=intent.request_id,
                     lot_id=verdict.lot_id,
-                    decision="INTERCEPT",
+                    decision=decision,
                     reason_code=verdict.reason_code,
                     allocated_grams=0,
                     allocated_boxes=0,
                     config_hash=edition.config_hash,
-                    payload={"matched_rules": [m.rule_id for m in verdict.matched_rules]},
+                    payload={
+                        "basis": "COMPLIANCE_GATE",
+                        "matched_rules": [m.rule_id for m in verdict.matched_rules],
+                        "rule_details": [m.detail for m in verdict.matched_rules],
+                        "rule_evidence": [m.evidence for m in verdict.matched_rules],
+                        "primary_status": verdict.primary_status.value,
+                        "primary_priority": verdict.primary_priority,
+                        "prior_release_voided": verdict.expired_record_voided,
+                        "harvest_utc": span["harvest_utc"],
+                        "recorded_harvest_utc": span["recorded_harvest_utc"],
+                        "harvest_time_corrected": span["harvest_time_corrected"],
+                        "shelf_life_hours": span["shelf_life_hours"],
+                        "remaining_shelf_life_hours": span["remaining_shelf_life_hours"],
+                        "policy_version": edition.version,
+                    },
                 )
                 slips.append(asdict(slip))
             for ranked in rank_result.ranked_lots:
                 alloc = alloc_by_lot.get(ranked.lot_id)
                 grams = alloc.allocated_grams if alloc else 0
                 boxes = alloc.allocated_boxes if alloc else 0
+                span = self._lot_life_span(ranked.lot_id, lot_map, gate_policy, intent.order_utc)
                 slip = self.dispatch_log.record_slip(
                     request_id=intent.request_id,
                     lot_id=ranked.lot_id,
@@ -271,14 +396,53 @@ class TruffleRecallCoordinator:
                     allocated_grams=grams,
                     allocated_boxes=boxes,
                     config_hash=edition.config_hash,
-                    payload={"rank_position": ranked.rank_position, "calibrated_prob": ranked.calibrated_prob},
+                    payload={
+                        "basis": "RANK_ORDERING",
+                        "rank_position": ranked.rank_position,
+                        "calibrated_prob": ranked.calibrated_prob,
+                        "ordering_policy": rank_result.ordering_policy,
+                        "near_expiry_policy": rank_result.near_expiry_policy,
+                        "freshness_score": ranked.freshness_score,
+                        "aroma_fit": ranked.aroma_fit,
+                        "allocation_score": ranked.allocation_score,
+                        "freshness_weight": float(edition.payload.get("freshness_weight", 0.6)),
+                        "aroma_weight": float(edition.payload.get("aroma_weight", 0.4)),
+                        "expiry_band": ranked.expiry_band,
+                        "promoted_for_expiry": ranked.promoted_for_expiry,
+                        "remaining_shelf_life_hours": ranked.remaining_shelf_life_hours,
+                        "harvest_utc": span["harvest_utc"],
+                        "recorded_harvest_utc": span["recorded_harvest_utc"],
+                        "harvest_time_corrected": span["harvest_time_corrected"],
+                        "shelf_life_hours": span["shelf_life_hours"],
+                        "policy_version": edition.version,
+                    },
                 )
                 slips.append(asdict(slip))
+
+        for ranked in rank_result.ranked_lots:
+            span = self._lot_life_span(ranked.lot_id, lot_map, gate_policy, intent.order_utc)
+            span.update(
+                {
+                    "rank_position": ranked.rank_position,
+                    "freshness_score": ranked.freshness_score,
+                    "aroma_fit": ranked.aroma_fit,
+                    "allocation_score": ranked.allocation_score,
+                    "expiry_band": ranked.expiry_band,
+                    "promoted_for_expiry": ranked.promoted_for_expiry,
+                    "calibrated_prob": ranked.calibrated_prob,
+                    "allocated_grams": alloc_by_lot[ranked.lot_id].allocated_grams if ranked.lot_id in alloc_by_lot else 0,
+                    "allocated_boxes": alloc_by_lot[ranked.lot_id].allocated_boxes if ranked.lot_id in alloc_by_lot else 0,
+                }
+            )
+            allocation_basis.append(span)
 
         return {
             "request_id": intent.request_id,
             "policy_version": edition.version,
             "config_hash": edition.config_hash,
+            "ordering_policy": rank_result.ordering_policy,
+            "near_expiry_policy": rank_result.near_expiry_policy,
+            "corrected_harvest_lot_ids": list(rank_result.corrected_harvest_lot_ids),
             "intent": {
                 "normalized_query": intent.normalized_query,
                 "species_code": intent.species_code,
@@ -301,7 +465,34 @@ class TruffleRecallCoordinator:
                 for v in blocked_verdicts
             ],
             "quota_receipt": asdict(quota_receipt),
+            "allocation_basis": allocation_basis,
             "dispatch_slips": slips,
+        }
+
+    def _lot_life_span(
+        self,
+        lot_id: str,
+        lot_map: dict[str, TruffleLotFeature],
+        policy: ColdChainPolicy,
+        check_utc: str,
+    ) -> dict[str, Any]:
+        """Return the written shelf-life basis for a lot (harvest, shelf-life, remaining)."""
+        lot = lot_map[lot_id]
+        shelf_life = self._shelf_life_hours_for(lot.species, policy)
+        remaining: float | None = None
+        if shelf_life is not None and lot.harvest_utc:
+            elapsed = ClosedSeasonGateService.elapsed_hours(lot.harvest_utc, check_utc)
+            if elapsed is not None:
+                remaining = shelf_life - elapsed
+        return {
+            "lot_id": lot_id,
+            "harvest_utc": lot.harvest_utc,
+            "recorded_harvest_utc": lot.recorded_harvest_utc,
+            "harvest_time_corrected": bool(
+                lot.recorded_harvest_utc and lot.recorded_harvest_utc != lot.harvest_utc
+            ),
+            "shelf_life_hours": shelf_life,
+            "remaining_shelf_life_hours": remaining,
         }
 
     def publish_policy(

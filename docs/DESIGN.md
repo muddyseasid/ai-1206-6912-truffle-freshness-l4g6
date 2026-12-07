@@ -10,8 +10,8 @@
 |---|---|---|---|---|
 | `truffle_intent_lexer` | 请求词法清洗、字符偏移对齐、克重单位换算与安全缺省填充 | `POST /api/intent/parse` | `src/truffle_fresh_recall/truffle_intent_lexer/service.py` | `tests/test_truffle_intent_lexer.py` |
 | `forage_multi_hit` | 产地 BM25、鲜度香气向量与主厨复购协同三路召回及 RRF 融合 | `POST /api/recall/search` | `src/truffle_fresh_recall/forage_multi_hit/service.py` | `tests/test_forage_multi_hit.py` |
-| `closed_season_gate` | 采挖休季半开窗与冷链超温优先级仲裁及配置指纹缓存 | `POST /api/gate/check` | `src/truffle_fresh_recall/closed_season_gate/service.py` | `tests/test_closed_season_gate.py` |
-| `aroma_ips_ranker` | IPS 曝光逆倾向纠偏、平移 LogSumExp 校准与单批一致打分 | `POST /api/rank/score` | `src/truffle_fresh_recall/aroma_ips_ranker/service.py` | `tests/test_aroma_ips_ranker.py` |
+| `closed_season_gate` | 采挖休季双时点判定、冷链超温与保质期优先级仲裁及配置指纹缓存 | `POST /api/gate/check` | `src/truffle_fresh_recall/closed_season_gate/service.py` | `tests/test_closed_season_gate.py` |
+| `aroma_ips_ranker` | IPS 曝光逆倾向纠偏、鲜度+香气联合排序、临近到期前置与单批一致打分 | `POST /api/rank/score` | `src/truffle_fresh_recall/aroma_ips_ranker/service.py` | `tests/test_aroma_ips_ranker.py` |
 | `lot_quota_divider` | `Decimal` 最大余额法分配现货批池克重/盒数并保障总额守恒 | `POST /api/quota/allocate` | `src/truffle_fresh_recall/lot_quota_divider/service.py` | `tests/test_lot_quota_divider.py` |
 | `season_ban_registry` | SQLite WAL 乐观锁发布/回切策略版本并广播 `config_hash` 失效 | `POST /api/policy/publish` | `src/truffle_fresh_recall/season_ban_registry/service.py` | `tests/test_season_ban_registry.py` |
 | `truffle_dispatch_log` | 放行/拦截台账哈希链存证、配置绑定缓存与原子 JSON 导出 | `POST /api/dispatch/export` | `src/truffle_fresh_recall/truffle_dispatch_log/service.py` | `tests/test_truffle_dispatch_log.py` |
@@ -22,6 +22,10 @@
 |---|---|---|---|---|
 | 多路召回量纲悬殊 | 某路分数整体放大千倍后直接覆盖其余两路 | RRF 秩次融合配合通道内 Z-Score 标准化，确保单路尺度放大不改变融合位次 | `src/truffle_fresh_recall/forage_multi_hit/service.py` | `tests/test_forage_multi_hit.py::TestForageMultiHit::test_rrf_invariant_to_channel_scaling` |
 | 休季与冷链超温并发命中 | 按规则书写顺序覆盖导致主拦截原因漂移 | 设定固定优先级表并按 `(-priority, rule_id)` 排序生成确定性主原因与冲突列表 | `src/truffle_fresh_recall/closed_season_gate/service.py` | `tests/test_closed_season_gate.py::TestClosedSeasonGate::test_rule_order_independent_priority_arbitration` |
+| 开季后下单掩盖休季采挖 | 只校验下单时刻放行休季期采挖批次 | 同一休季窗并校验下单时刻与采挖时刻，证据记录 `ORDER_TIME`/`HARVEST_TIME` | `src/truffle_fresh_recall/closed_season_gate/service.py` | `tests/test_closed_season_gate.py::TestHarvestTimeAndShelfLifeGate::test_order_after_opening_cannot_release_batch_foraged_in_closed_season` |
+| 保质规则更新后旧放行仍分货 | 过期批继续按旧结论进入配额池 | `SHELF_LIFE_EXPIRED` 优先级 90 高于冷链与探头，命中即 `expired_record_voided` 并写 `VOID_PRIOR_RELEASE` 台账 | `src/truffle_fresh_recall/closed_season_gate/service.py` | `tests/test_end_to_end.py::TestShelfLifeAndHarvestCorrectionFlow::test_shelf_life_policy_update_voids_prior_release_and_never_redistributes` |
+| 迟到更正采挖时间复用旧鲜度 | 缓存键不含采挖时间导致误用旧分 | 排序器缓存键纳入 `harvest_utc`/`recorded_harvest_utc`，并以更正时间重算鲜度 | `src/truffle_fresh_recall/aroma_ips_ranker/service.py` | `tests/test_aroma_ips_ranker.py::TestFreshnessAromaOrdering::test_corrected_harvest_time_recomputes_freshness_and_bypasses_cache` |
+| 临近到期合规货排序两难 | 只挑香气贴合拖到过期，或只挑新货错过风味 | 鲜度+香气联合得分；近到期带仅在香气贴合度达阈值（最优减 `aroma_tolerance`）才前置 | `src/truffle_fresh_recall/aroma_ips_ranker/service.py` | `tests/test_aroma_ips_ranker.py::TestFreshnessAromaOrdering::test_near_expiry_lot_promoted_only_when_aroma_fits_menu` |
 | 极端打分上溢与拼批偏差 | `±500` 分值引发 `inf/nan`，拼批统计污染单条分数 | 局部最大值平移 `LogSumExp`/`Softmax` 与单样本独立特征归约，严格隔离拼批影响 | `src/truffle_fresh_recall/aroma_ips_ranker/service.py` | `tests/test_aroma_ips_ranker.py::TestAromaIpsRanker::test_batch_invariance_single_vs_mixed_batch` |
 | 现货配额舍入尾差 | 浮点比例切分四舍五入后总克重多算或漏算 | `Decimal` 整数基准配合最大余额法逐单位回补并校验物理库存上限 | `src/truffle_fresh_recall/lot_quota_divider/service.py` | `tests/test_lot_quota_divider.py::TestLotQuotaDivider::test_conservation_with_awkward_ratios_and_caps` |
 | 并发换版覆盖与陈旧缓存 | 旧版本提交覆写新策略或下游继续复用旧缓存结果 | `BEGIN IMMEDIATE` 校验单调期望版本号，变更后计算 `config_hash` 并同步清理下游三模块缓存 | `src/truffle_fresh_recall/season_ban_registry/service.py` | `tests/test_end_to_end.py::TestEndToEndTrufflePipeline::test_policy_publish_and_rollback_invalidates_three_modules` |
@@ -32,6 +36,7 @@
 - **单条与拼批评分一致不变式**：同一批池样本作为单条请求输入与混入不同长度/含掩码填充的多样本批次输入，输出的校准前效用分与 IPS 加权分绝对误差严格低于 `1e-9`。
 - **版本单调与跨模块缓存联动**：`season_ban_registry` 在 SQLite WAL `BEGIN IMMEDIATE` 事务内推进单调递增版本号并生成规范 `config_hash`，随即将失效通知派发至 `closed_season_gate`、`aroma_ips_ranker` 与 `truffle_dispatch_log`。
 - **台账哈希链与原子导出**：每条放行/拦截单携带前序摘要 `prev_digest` 与自身 `entry_digest`，JSON 导出先写入同目录临时文件并执行 `fsync`，再通过 `os.replace` 原子替换目标文件。
+- **采买单依据可追溯**：放行单 `payload.basis=RANK_ORDERING` 记录 `freshness_score`、`aroma_fit`、`allocation_score`、`expiry_band`、`remaining_shelf_life_hours`、`harvest_utc`/`recorded_harvest_utc`、`shelf_life_hours` 与 `ordering_policy`；拦截与作废单 `payload.basis=COMPLIANCE_GATE` 记录命中规则证据。`allocation_basis` 汇总每条批次的排序与配额依据。
 
 ## 5. 当前范围与运行边界
 - 纯 Python 3.11 标准库离线运行，不依赖外部向量数据库、模型权重或联网词表服务。
